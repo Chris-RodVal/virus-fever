@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Virus Fever (v0)</title>
+  <style>
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,'Helvetica Neue',Arial}
+    #gameCanvas{display:block;background:white;width:100vw;height:100vh}
+    #overlay{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+    .ui{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(255,255,255,0.95);padding:18px;border-radius:8px;box-shadow:0 6px 30px rgba(0,0,0,0.12);pointer-events:auto}
+    label{display:block;margin:6px 0 2px;font-weight:600}
+    input[type=text]{width:260px;padding:8px;border-radius:6px;border:1px solid #ddd}
+    button{margin-top:10px;padding:8px 12px;border-radius:6px;border:0;background:#2b6ef6;color:white;font-weight:600;cursor:pointer}
+    #topHUD{position:absolute;left:10px;top:10px;background:rgba(255,255,255,0.8);padding:8px;border-radius:6px;box-shadow:0 3px 10px rgba(0,0,0,0.08)}
+    #playersList{max-height:120px;overflow:auto}
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+  <div id="overlay">
+    <div id="nameModal" class="ui">
+      <h3 style="margin:0 0 8px 0">Virus Fever</h3>
+      <div>Ingresa tu nombre para jugar (máx 12 caracteres)</div>
+      <label for="nameInput">Nombre</label>
+      <input id="nameInput" type="text" maxlength="12" placeholder="Jugador123" />
+      <label for="colorInput">Color (opcional)</label>
+      <input id="colorInput" type="color" value="#ff5c5c" />
+      <div style="margin-top:8px">Modo de juego</div>
+      <select id="modeSelect">
+        <option value="single">Single (local bots)</option>
+        <option value="multi">Multiplayer (requiere WS server)</option>
+      </select>
+      <label for="wsInput">WS server URL (wss://... ó ws://...)</label>
+      <input id="wsInput" type="text" placeholder="wss://mi-servidor.example.com:443 (opcional)" style="width:100%" />
+      <button id="playBtn">Jugar</button>
+      <div style="margin-top:6px;font-size:12px;color:#666">Versión v0 — ejecuta en GitHub Pages. Para multijugador real despliega server.js y pega su URL wss://...</div>
+    </div>
+
+    <div id="topHUD" style="display:none">
+      <div>Jugador: <span id="hudName"></span></div>
+      <div>Puntuación: <span id="hudScore">0</span></div>
+      <div id="playersList"></div>
+    </div>
+  </div>
+
+  <script>
+  // ---------------- CONFIG
+  const CONFIG = {
+    CANVAS_BG: '#ffffff',
+    MAX_PLAYERS: 100,
+    TICK_RATE: 60, // client frame target
+    SERVER_TICK_RATE: 20, // how often client sends updates to server (if connected)
+    LOCAL_BOT_COUNTS: {pro:0.05, intermediate:0.15, passive:0.8},
+    BOT_TOTAL: 99,
+    MAP_SIZE: 4000,
+    PLAYER_START_MASS: 10,
+    FOOD_MASS: 1,
+    FOOD_COUNT: 400,
+    EAT_RATIO: 1.1,
+  };
+
+  // ---------------- Utility
+  function rand(min, max){ return Math.random()*(max-min)+min }
+  function randInt(min,max){ return Math.floor(rand(min,max+1)) }
+  function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.hypot(dx,dy) }
+  function clamp(v,a,b){ return Math.max(a,Math.min(b,v)) }
+
+  // ---------------- Entity classes
+  class Cell{
+    constructor(id,x,y,mass,color,name,isBot=false){
+      this.id = id;
+      this.x = x; this.y = y;
+      this.vx = 0; this.vy = 0;
+      this.mass = mass;
+      this.color = color;
+      this.name = name || '';
+      this.isBot = isBot;
+      this.alive = true;
+    }
+    get radius(){ return Math.sqrt(this.mass)*6 } // visual scale
+    speed(){
+      const base = 6.5; // tweak: slightly faster
+      return base / Math.sqrt(this.mass) + 0.6;
+    }
+    update(dt){
+      this.x += this.vx*dt; this.y += this.vy*dt;
+      this.x = clamp(this.x, -CONFIG.MAP_SIZE/2, CONFIG.MAP_SIZE/2);
+      this.y = clamp(this.y, -CONFIG.MAP_SIZE/2, CONFIG.MAP_SIZE/2);
+    }
+  }
+
+  // ---------------- Game State
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  let W=canvas.width=innerWidth, H=canvas.height=innerHeight;
+  window.addEventListener('resize', ()=>{ W=canvas.width=innerWidth; H=canvas.height=innerHeight });
+
+  const userInput = {mouseX:0, mouseY:0, mouseDown:false};
+  canvas.addEventListener('mousemove', e=>{ userInput.mouseX=e.clientX; userInput.mouseY=e.clientY });
+  canvas.addEventListener('mousedown', e=>{ userInput.mouseDown=true });
+  canvas.addEventListener('mouseup', e=>{ userInput.mouseDown=false });
+
+  let world = {
+    selfId: null,
+    players: new Map(),
+    foods: [],
+    nextId: 1,
+    cameraX:0, cameraY:0,
+    ws: null,
+    connected: false,
+  };
+
+  // ---------------- HUD
+  const nameModal = document.getElementById('nameModal');
+  const playBtn = document.getElementById('playBtn');
+  const nameInput = document.getElementById('nameInput');
+  const colorInput = document.getElementById('colorInput');
+  const hudName = document.getElementById('hudName');
+  const hudScore = document.getElementById('hudScore');
+  const topHUD = document.getElementById('topHUD');
+  const playersList = document.getElementById('playersList');
+  const modeSelect = document.getElementById('modeSelect');
+  const wsInput = document.getElementById('wsInput');
+
+  playBtn.addEventListener('click', ()=>{
+    const name = (nameInput.value || 'Jugador').slice(0,12);
+    const color = colorInput.value || '#ff5c5c';
+    const mode = modeSelect.value;
+    const wsUrl = wsInput.value.trim() || null;
+    startGame(name, color, mode, wsUrl);
+    nameModal.style.display='none';
+    topHUD.style.display='block';
+  });
+
+  function addFood(count){
+    for(let i=0;i<count;i++){
+      world.foods.push({x:rand(-CONFIG.MAP_SIZE/2,CONFIG.MAP_SIZE/2), y:rand(-CONFIG.MAP_SIZE/2,CONFIG.MAP_SIZE/2), mass:CONFIG.FOOD_MASS, id:'f'+Math.random().toString(36).slice(2,9) });
+    }
+  }
+
+  // ---------------- Local Bot AI (fallback single-player)
+  function spawnLocalBots(total, distribution){
+    const bots = [];
+    const types = [];
+    const nPro = Math.floor(total*distribution.pro);
+    const nInter = Math.floor(total*distribution.intermediate);
+    const nPass = total - nPro - nInter;
+    for(let i=0;i<nPro;i++) types.push('pro');
+    for(let i=0;i<nInter;i++) types.push('inter');
+    for(let i=0;i<nPass;i++) types.push('pass');
+
+    types.forEach((t, idx)=>{
+      const id = 'bot_'+Date.now().toString(36)+'_'+idx;
+      const c = '#'+Math.floor(Math.random()*16777215).toString(16).padStart(6,'0');
+      const cell = new Cell(id, rand(-CONFIG.MAP_SIZE/2,CONFIG.MAP_SIZE/2), rand(-CONFIG.MAP_SIZE/2,CONFIG.MAP_SIZE/2), rand(6,18), c, 'Bot_'+(idx+1), true);
+      cell.aiType = t;
+      cell.target = {x:cell.x, y:cell.y};
+      world.players.set(id, cell);
+      bots.push(cell);
+    });
+  }
+
+  // ---------------- Start Game
+  function startGame(name, color, mode, wsUrl){
+    const id = 'p_'+Date.now().toString(36);
+    const player = new Cell(id, 0, 0, CONFIG.PLAYER_START_MASS, color, name, false);
+    world.players.set(id, player);
+    world.selfId = id;
+    hudName.textContent = name;
+
+    addFood(CONFIG.FOOD_COUNT);
+
+    if(mode==='multi' && wsUrl){
+      connectWS(wsUrl, id, name, color);
+    }else{
+      const toSpawn = Math.max(0, CONFIG.MAX_PLAYERS-1);
+      spawnLocalBots(toSpawn, CONFIG.LOCAL_BOT_COUNTS);
+      lastTime = performance.now();
+      loop(lastTime);
+    }
+  }
+
+  // ---------------- WebSocket client (optional multiplayer)
+  let lastSend = 0;
+  function connectWS(url, id, name, color){
+    try{
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      world.ws = ws;
+      ws.onopen = ()=>{
+        console.log('WS open');
+        world.connected = true;
+        ws.send(JSON.stringify({type:'join', id, name, color}));
+        lastTime = performance.now();
+        loop(lastTime);
+      };
+      ws.onmessage = (msg)=>{
+        try{
+          const data = JSON.parse(msg.data);
+          if(data.type==='snapshot') applySnapshot(data);
+          if(data.type==='init'){ if(data.foods) world.foods = data.foods; }
+        }catch(e){ console.warn('ws parse',e) }
+      };
+      ws.onclose = ()=>{ console.log('WS closed'); world.connected=false }
+      ws.onerror = (e)=>{ console.warn('WS err',e); world.connected=false }
+    }catch(e){ console.error(e); world.connected=false }
+  }
+
+  function applySnapshot(snap){
+    const keeping = new Set();
+    snap.players.forEach(p=>{
+      keeping.add(p.id);
+      let cell = world.players.get(p.id);
+      if(!cell){ cell = new Cell(p.id, p.x, p.y, p.mass, p.color, p.name, p.isBot); world.players.set(p.id, cell); }
+      cell.x = p.x; cell.y = p.y; cell.mass = p.mass; cell.color = p.color; cell.name = p.name; cell.alive = true;
+    });
+    for(const [k,v] of world.players){ if(!keeping.has(k) && k!==world.selfId) world.players.delete(k); }
+    if(snap.foods) world.foods = snap.foods;
+  }
+
+  // ---------------- Game mechanics: eating, update
+  function gameTick(dt){
+    const self = world.players.get(world.selfId);
+    if(self){ world.cameraX = self.x; world.cameraY = self.y; }
+
+    if(self){
+      const mouseWorld = screenToWorld(userInput.mouseX, userInput.mouseY);
+      const angle = Math.atan2(mouseWorld.y - self.y, mouseWorld.x - self.x);
+      const sp = self.speed();
+      self.vx = Math.cos(angle)*sp;
+      self.vy = Math.sin(angle)*sp;
+      self.update(dt);
+    }
+
+    for(const cell of world.players.values()){
+      if(cell.isBot && cell.id!==world.selfId){
+        updateBotAI(cell, dt);
+        cell.update(dt);
+      }
+    }
+
+    for(let i=world.foods.length-1;i>=0;i--){
+      const f = world.foods[i];
+      for(const [id,p] of world.players){
+        if(!p.alive) continue;
+        if((p.x-f.x)**2 + (p.y-f.y)**2 < (p.radius+Math.sqrt(f.mass)*6)**2){
+          p.mass += f.mass;
+          world.foods.splice(i,1);
+          break;
+        }
+      }
+    }
+
+    const playersArr = Array.from(world.players.values());
+    for(let i=0;i<playersArr.length;i++){
+      for(let j=i+1;j<playersArr.length;j++){
+        const A = playersArr[i], B = playersArr[j];
+        if(!A.alive || !B.alive) continue;
+        const d = dist(A,B);
+        if(d < Math.max(1, A.radius) + Math.max(1, B.radius)){
+          if(A.mass > B.mass*CONFIG.EAT_RATIO){
+            A.mass += B.mass*0.8;
+            B.alive = false;
+            if(B.id === world.selfId){ /* you were eaten */ }
+            if(B.isBot) world.players.delete(B.id);
+          }else if(B.mass > A.mass*CONFIG.EAT_RATIO){
+            B.mass += A.mass*0.8;
+            A.alive = false;
+            if(A.id === world.selfId){ /* you were eaten */ }
+            if(A.isBot) world.players.delete(A.id);
+          }
+        }
+      }
+    }
+
+    while(world.foods.length < CONFIG.FOOD_COUNT) addFood(1);
+
+    if(self) hudScore.textContent = Math.floor(self.mass);
+
+    if(world.connected && world.ws && performance.now()-lastSend > 1000/CONFIG.SERVER_TICK_RATE){
+      const p = world.players.get(world.selfId);
+      if(p){
+        try{ world.ws.send(JSON.stringify({type:'update', id:p.id, x:p.x, y:p.y, mass:p.mass})); }catch(e){}
+      }
+      lastSend = performance.now();
+    }
+  }
+
+  // ---------------- Bot AI (simple)
+  function updateBotAI(bot, dt){
+    const self = world.players.get(world.selfId);
+    if(bot.aiType === 'pro'){
+      let target = null; let bestDist = 1e9;
+      for(const other of world.players.values()){
+        if(other.id === bot.id) continue;
+        if(other.mass < bot.mass*0.95){
+          const d = dist(bot, other);
+          if(d < bestDist){ bestDist=d; target=other }
+        }
+      }
+      if(!target && self && self.mass < bot.mass*0.95) target = self;
+      if(target){ bot.vx = (target.x - bot.x) / Math.max(1, Math.hypot(target.x-bot.x, target.y-bot.y)) * bot.speed(); bot.vy = (target.y - bot.y)/Math.max(1, Math.hypot(target.x-bot.x, target.y-bot.y)) * bot.speed(); }
+      else { wander(bot, dt); }
+    }else if(bot.aiType === 'inter'){
+      if(Math.random() < 0.02){
+        const f = world.foods[Math.floor(Math.random()*world.foods.length)]; if(f){ bot.vx = (f.x-bot.x)/Math.max(1,Math.hypot(f.x-bot.x,f.y-bot.y))*bot.speed(); bot.vy=(f.y-bot.y)/Math.max(1,Math.hypot(f.x-bot.x,f.y-bot.y))*bot.speed(); }
+      }else wander(bot, dt);
+    }else{
+      let avoid = null;
+      for(const other of world.players.values()){
+        if(other.id===bot.id) continue;
+        if(other.mass > bot.mass*1.5 && dist(bot,other) < 200){ avoid = other; break }
+      }
+      if(avoid){ const ang = Math.atan2(bot.y-avoid.y, bot.x-avoid.x); bot.vx = Math.cos(ang)*bot.speed(); bot.vy = Math.sin(ang)*bot.speed(); }
+      else wander(bot, dt);
+    }
+  }
+  function wander(bot, dt){
+    if(!bot._wanderTimer || performance.now() - bot._wanderTimer > 2000){ bot._wanderTimer = performance.now(); bot.target.x = rand(-CONFIG.MAP_SIZE/2,CONFIG.MAP_SIZE/2); bot.target.y = rand(-CONFIG.MAP_SIZE/2,CONFIG.MAP_SIZE/2); }
+    const ang = Math.atan2(bot.target.y-bot.y, bot.target.x-bot.x);
+    bot.vx = Math.cos(ang)*bot.speed(); bot.vy = Math.sin(ang)*bot.speed();
+  }
+
+  // ---------------- Rendering
+  function screenToWorld(sx, sy){
+    const self = world.players.get(world.selfId) || {x:0,y:0};
+    const camX = self.x; const camY = self.y;
+    const worldX = camX + (sx - W/2);
+    const worldY = camY + (sy - H/2);
+    return {x:worldX, y:worldY};
+  }
+
+  function worldToScreen(wx, wy){
+    const self = world.players.get(world.selfId) || {x:0,y:0};
+    return {x: W/2 + (wx - self.x), y: H/2 + (wy - self.y)};
+  }
+
+  function draw(){
+    ctx.fillStyle = CONFIG.CANVAS_BG; ctx.fillRect(0,0,W,H);
+    for(const f of world.foods){
+      const p = worldToScreen(f.x,f.y);
+      ctx.beginPath(); ctx.fillStyle = '#e0e0e0'; ctx.arc(p.x,p.y,Math.sqrt(f.mass)*6,0,Math.PI*2); ctx.fill();
+    }
+    const arr = Array.from(world.players.values()).sort((a,b)=>b.mass-a.mass);
+    arr.forEach(p=>{
+      if(!p.alive) return;
+      const s = worldToScreen(p.x,p.y);
+      ctx.beginPath(); ctx.fillStyle = p.color; ctx.arc(s.x,s.y,p.radius,0,Math.PI*2); ctx.fill();
+      if(p.name){ ctx.font = '12px Inter, Arial'; ctx.fillStyle = '#111'; ctx.textAlign='center'; ctx.fillText(p.name, s.x, s.y - p.radius - 6); }
+    });
+    ctx.beginPath(); ctx.strokeStyle='#333'; ctx.lineWidth=1; ctx.moveTo(W/2-8,H/2); ctx.lineTo(W/2+8,H/2); ctx.moveTo(W/2,H/2-8); ctx.lineTo(W/2,H/2+8); ctx.stroke();
+  }
+
+  // ---------------- Main loop
+  let lastTime = performance.now();
+  function loop(now){
+    const dt = Math.min(0.05,(now - lastTime)/1000);
+    gameTick(dt);
+    draw();
+    lastTime = now;
+    requestAnimationFrame(loop);
+  }
+
+  </script>
+</body>
+</html>
